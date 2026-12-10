@@ -1,8 +1,10 @@
-FROM python:3.12-slim AS builder
+FROM python:3.12-alpine AS builder
 
 ENV MALLOC_ARENA_MAX=2
 
 WORKDIR /app
+
+RUN apk add --no-cache gcc musl-dev
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir --progress-bar off -r requirements.txt

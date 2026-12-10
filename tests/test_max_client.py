@@ -1,7 +1,15 @@
 """Tests for app/max_client.py — OpCode enum and _parse_message."""
 
+import asyncio
 import pytest
-from app.max_client import MaxClient, MaxMessage, OpCode
+import msgpack
+from app.max_client import (
+    MaxClient,
+    MaxMessage,
+    OpCode,
+    _decode_packet,
+    _encode_packet,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -246,7 +254,7 @@ class TestMaxClientInit:
         assert c._my_id is None
 
     def test_ws_url_constant(self):
-        assert MaxClient.WS_URL == "wss://ws-api.oneme.ru/websocket"
+        assert MaxClient.WS_URL == "wss://api.oneme.ru/websocket"
 
     def test_heartbeat_sec_constant(self):
         assert MaxClient.HEARTBEAT_SEC == 30
@@ -275,3 +283,82 @@ class TestMaxClientInit:
 
         result = c.on_disconnect(my_handler)
         assert result is my_handler
+
+
+# ---------------------------------------------------------------------------
+# Binary protocol v10 framing (_encode_packet / _decode_packet)
+# ---------------------------------------------------------------------------
+
+class TestBinaryFraming:
+    def test_roundtrip_small_uncompressed(self):
+        pkt = _encode_packet(0, 7, OpCode.HANDSHAKE, {"deviceId": "abc"})
+        assert pkt[0] == 10
+        assert pkt[6] == 0  # cof == 0 (uncompressed)
+        decoded = _decode_packet(pkt)
+        assert decoded["ver"] == 10
+        assert decoded["cmd"] == 0
+        assert decoded["seq"] == 7
+        assert decoded["opcode"] == OpCode.HANDSHAKE
+        assert decoded["payload"] == {"deviceId": "abc"}
+
+    def test_roundtrip_large_lz4_compressed(self):
+        payload = {"text": "hello world " * 40, "chatId": 123456789}
+        pkt = _encode_packet(1, 42, OpCode.AUTH_SNAPSHOT, payload)
+        assert pkt[6] > 0  # cof > 0 (LZ4 compressed)
+        decoded = _decode_packet(pkt)
+        assert decoded["cmd"] == 1
+        assert decoded["seq"] == 42
+        assert decoded["opcode"] == OpCode.AUTH_SNAPSHOT
+        assert decoded["payload"] == payload
+
+    def test_roundtrip_empty_payload(self):
+        pkt = _encode_packet(1, 3, OpCode.HEARTBEAT_PING, None)
+        assert len(pkt) == 10
+        decoded = _decode_packet(pkt)
+        assert decoded["payload"] == {}
+
+    def test_decodes_ext_type_1_bigint(self):
+        big_val = 1796919303668
+        ext = msgpack.ExtType(1, msgpack.packb(big_val))
+        pkt = _encode_packet(0, 1, OpCode.DISPATCH, {"time": ext})
+        decoded = _decode_packet(pkt)
+        assert decoded["payload"] == {"time": big_val}
+
+    def test_rejects_short_packet(self):
+        with pytest.raises(ValueError, match="short"):
+            _decode_packet(b"\x0a\x00\x00")
+
+
+class TestHandleBinaryPayloads:
+    async def test_auth_snapshot_with_bytes_and_nested_contact(self):
+        c = MaxClient(token="tok", device_id="dev")
+        captured = {}
+
+        @c.on_ready
+        async def on_ready(payload):
+            captured.update(payload)
+
+        await c._handle({
+            "ver": 10,
+            "cmd": 1,
+            "seq": 1,
+            "opcode": OpCode.AUTH_SNAPSHOT,
+            "payload": {
+                "profile": {"contact": {"id": 999}},
+                "updates": b"\x01\x02\x03",
+                "chats": [],
+            },
+        })
+        await asyncio.sleep(0)
+        assert c._my_id == 999
+        assert captured["updates"] == b"\x01\x02\x03"
+
+    async def test_unknown_event_with_bytes_does_not_crash(self):
+        c = MaxClient(token="tok", device_id="dev")
+        await c._handle({
+            "ver": 10,
+            "cmd": 0,
+            "seq": 5,
+            "opcode": 999,
+            "payload": {"blob": b"\xde\xad\xbe\xef"},
+        })

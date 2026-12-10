@@ -6,6 +6,7 @@ from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.constants import MessageEntityType
+from telegram.error import RetryAfter
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -346,11 +347,13 @@ async def post_topic_intro(bot, supergroup_id, max_client: MaxClient,
         data = await max_client.download_file(photo_url)
         if data:
             try:
-                sent = await bot.send_photo(
-                    chat_id=int(supergroup_id),
-                    photo=InputFile(io.BytesIO(data), filename="profile.jpg"),
-                    caption=body, parse_mode="HTML",
-                    message_thread_id=thread_id,
+                sent = await _tg_call_with_retry(
+                    lambda: bot.send_photo(
+                        chat_id=int(supergroup_id),
+                        photo=InputFile(io.BytesIO(data), filename="profile.jpg"),
+                        caption=body, parse_mode="HTML",
+                        message_thread_id=thread_id,
+                    )
                 )
             except Exception:
                 log.exception("post_topic_intro: send_photo failed")
@@ -358,9 +361,11 @@ async def post_topic_intro(bot, supergroup_id, max_client: MaxClient,
 
     if sent is None:
         try:
-            sent = await bot.send_message(
-                chat_id=int(supergroup_id), text=body, parse_mode="HTML",
-                message_thread_id=thread_id,
+            sent = await _tg_call_with_retry(
+                lambda: bot.send_message(
+                    chat_id=int(supergroup_id), text=body, parse_mode="HTML",
+                    message_thread_id=thread_id,
+                )
             )
         except Exception:
             log.exception("post_topic_intro: send_message failed")
@@ -368,13 +373,113 @@ async def post_topic_intro(bot, supergroup_id, max_client: MaxClient,
 
     if pin and sent is not None:
         try:
-            await bot.pin_chat_message(
-                chat_id=int(supergroup_id),
-                message_id=sent.message_id,
-                disable_notification=True,
+            await _tg_call_with_retry(
+                lambda: bot.pin_chat_message(
+                    chat_id=int(supergroup_id),
+                    message_id=sent.message_id,
+                    disable_notification=True,
+                )
             )
         except Exception:
             log.exception("post_topic_intro: pin_chat_message failed")
+
+
+async def _tg_call_with_retry(coro_factory, attempts: int = 5):
+    """Execute a Telegram Bot API call, sleeping on RetryAfter rate limits."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return await coro_factory()
+        except RetryAfter as exc:
+            if attempt == attempts:
+                raise
+            wait_s = float(exc.retry_after) + 1.0
+            log.warning("Telegram RetryAfter %.1fs (attempt %d/%d)", wait_s, attempt, attempts)
+            await asyncio.sleep(wait_s)
+
+
+async def sync_missing_topics(
+    bot,
+    supergroup_id: int | str,
+    max_client: MaxClient,
+    topic_store: TopicStore,
+    *,
+    delay_sec: float = 1.0,
+) -> dict:
+    """Create Telegram forum topics for all known MAX chats not yet mapped."""
+    resolver = getattr(max_client, "resolver", None)
+    if resolver is None:
+        return {"created": 0, "skipped": 0, "failed": 0}
+
+    allowed_chats = set(getattr(max_client, "chat_ids", []) or [])
+    created = 0
+    skipped = 0
+    failed = 0
+
+    for max_chat_id in list(resolver.chats_raw.keys()):
+        if max_chat_id == 0:
+            continue
+        if allowed_chats and max_chat_id not in allowed_chats:
+            continue
+        if topic_store.get_topic(max_chat_id) is not None:
+            skipped += 1
+            continue
+
+        if resolver.is_dm(max_chat_id):
+            peer_id = _peer_id_in_dm(resolver, max_chat_id)
+            if peer_id is not None:
+                title = await resolver.resolve_user(peer_id)
+            else:
+                title = resolver.chat_name(max_chat_id)
+        else:
+            title = resolver.chat_name(max_chat_id)
+
+        title = (title or str(max_chat_id)).strip()[:128]
+        try:
+            topic = await _tg_call_with_retry(
+                lambda t=title: bot.create_forum_topic(chat_id=int(supergroup_id), name=t)
+            )
+            thread_id = topic.message_thread_id
+            topic_store.set_topic(max_chat_id, thread_id, title)
+            await post_topic_intro(bot, supergroup_id, max_client, max_chat_id, thread_id)
+            created += 1
+            log.info("Synced topic %r (thread=%s) for MAX chat %s", title, thread_id, max_chat_id)
+        except Exception:
+            failed += 1
+            log.exception("sync_missing_topics failed for MAX chat %s (%r)", max_chat_id, title)
+
+        if delay_sec > 0:
+            await asyncio.sleep(delay_sec)
+
+    return {"created": created, "skipped": skipped, "failed": failed}
+
+
+async def _cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Create Telegram topics for all known MAX chats that lack a topic yet."""
+    message = update.message
+    if message is None:
+        return
+
+    allowed_user_id = context.bot_data.get(ALLOWED_USER_KEY)
+    if allowed_user_id and update.effective_user and update.effective_user.id != allowed_user_id:
+        return
+
+    max_client: MaxClient | None = context.bot_data.get(MAX_CLIENT_KEY)
+    if not max_client or getattr(max_client, "resolver", None) is None:
+        await message.reply_text("⚠️ Max клиент ещё не подключён.")
+        return
+
+    topic_store: TopicStore = context.bot_data[TOPIC_STORE_KEY]
+    supergroup_id = context.bot_data[SUPERGROUP_KEY]
+    await message.reply_text("🔄 Создаю топики для всех недостающих чатов MAX...")
+
+    stats = await sync_missing_topics(
+        context.bot, supergroup_id, max_client, topic_store,
+    )
+    await message.reply_text(
+        f"✅ Синхронизация завершена: создано <b>{stats['created']}</b>, "
+        f"уже было <b>{stats['skipped']}</b>, ошибок <b>{stats['failed']}</b>.",
+        parse_mode="HTML",
+    )
 
 
 async def _cmd_bind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -611,6 +716,7 @@ HELP_TEXT = (
     "новый топик к чату MAX.\n"
     "• <code>/add &lt;https://max.ru/join/...&gt;</code> — открыть "
     "групповую/канальную ссылку MAX, создать топик и поставить карточку.\n"
+    "• <code>/sync</code> — создать топики для всех чатов MAX, у которых ещё нет топика.\n"
     "• <code>/profile</code> — внутри топика: показать профиль собеседника "
     "из MAX (имя, id, аватар).\n"
     "• <code>/intro</code> — перепостить и закрепить карточку профиля "
@@ -912,6 +1018,7 @@ def build_tg_app(token: str, max_client: MaxClient, supergroup_id: str,
     chat_filter = filters.Chat(chat_id=int(supergroup_id))
     app.add_handler(CommandHandler("bind", _cmd_bind, filters=chat_filter))
     app.add_handler(CommandHandler("add", _cmd_add, filters=chat_filter))
+    app.add_handler(CommandHandler("sync", _cmd_sync, filters=chat_filter))
     app.add_handler(CommandHandler("profile", _cmd_profile, filters=chat_filter))
     app.add_handler(CommandHandler("intro", _cmd_intro, filters=chat_filter))
     app.add_handler(CommandHandler("del", _cmd_del, filters=chat_filter))

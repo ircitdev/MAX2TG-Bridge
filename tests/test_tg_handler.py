@@ -2,12 +2,17 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
+from telegram.error import RetryAfter
+
 from app.tg_handler import (
     ALLOWED_USER_KEY,
     MAX_CLIENT_KEY,
+    SUPERGROUP_KEY,
     TOPIC_STORE_KEY,
+    _cmd_sync,
     _on_topic_message,
     build_tg_app,
+    sync_missing_topics,
 )
 
 
@@ -192,3 +197,81 @@ class TestBuildTgApp:
                             _make_topic_store())
 
         assert app.handlers[0]
+
+
+# ---------------------------------------------------------------------------
+# sync_missing_topics & /sync
+# ---------------------------------------------------------------------------
+
+class TestSyncMissingTopics:
+    async def test_creates_missing_and_skips_existing_and_self_chat(self):
+        bot = MagicMock()
+        t1 = MagicMock(message_thread_id=101)
+        t2 = MagicMock(message_thread_id=102)
+        bot.create_forum_topic = AsyncMock(side_effect=[t1, t2])
+        sent_msg = MagicMock(message_id=500)
+        bot.send_message = AsyncMock(return_value=sent_msg)
+        bot.pin_chat_message = AsyncMock()
+
+        resolver = MagicMock()
+        resolver.my_id = 1
+        resolver.chats_raw = {
+            0: {"id": 0, "type": "DIALOG", "participants": {1: {}}},
+            10: {"id": 10, "type": "DIALOG", "participants": {1: {}, 2: {}}},
+            20: {"id": 20, "type": "DIALOG", "participants": {1: {}, 3: {}}},
+            -30: {"id": -30, "type": "CHAT", "title": "My Group", "participants": {1: {}, 2: {}}},
+        }
+        resolver.is_dm = MagicMock(side_effect=lambda cid: cid in (0, 10, 20))
+        resolver.resolve_user = AsyncMock(return_value="Alice")
+        resolver.chat_name = MagicMock(side_effect=lambda cid: "My Group" if cid == -30 else str(cid))
+        resolver.contacts_raw = {}
+
+        max_client = MagicMock()
+        max_client.resolver = resolver
+        max_client.chat_ids = []
+        max_client.fetch_contacts = AsyncMock(return_value={})
+
+        store = MagicMock()
+        store.get_topic = MagicMock(side_effect=lambda cid: 55 if cid == 10 else None)
+        store.set_topic = MagicMock()
+
+        stats = await sync_missing_topics(bot, -100123, max_client, store, delay_sec=0)
+
+        assert stats == {"created": 2, "skipped": 1, "failed": 0}
+        assert bot.create_forum_topic.call_count == 2
+        store.set_topic.assert_any_call(20, 101, "Alice")
+        store.set_topic.assert_any_call(-30, 102, "My Group")
+
+    async def test_retries_on_retry_after(self):
+        bot = MagicMock()
+        t1 = MagicMock(message_thread_id=201)
+        bot.create_forum_topic = AsyncMock(side_effect=[RetryAfter(0), t1])
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=600))
+        bot.pin_chat_message = AsyncMock()
+
+        resolver = MagicMock()
+        resolver.my_id = 1
+        resolver.chats_raw = {-50: {"id": -50, "type": "CHAT", "title": "Retry Group", "participants": {}}}
+        resolver.is_dm = MagicMock(return_value=False)
+        resolver.chat_name = MagicMock(return_value="Retry Group")
+
+        max_client = MagicMock()
+        max_client.resolver = resolver
+        max_client.chat_ids = []
+
+        store = MagicMock()
+        store.get_topic = MagicMock(return_value=None)
+        store.set_topic = MagicMock()
+
+        stats = await sync_missing_topics(bot, -100123, max_client, store, delay_sec=0)
+        assert stats == {"created": 1, "skipped": 0, "failed": 0}
+        assert bot.create_forum_topic.call_count == 2
+
+    async def test_cmd_sync_replies_when_disconnected(self):
+        update = _make_update("/sync", thread_id=None, is_topic_message=False)
+        ctx = _make_context(max_client=None, topic_store=_make_topic_store())
+        ctx.bot_data[SUPERGROUP_KEY] = -100123
+
+        await _cmd_sync(update, ctx)
+        update.message.reply_text.assert_called_once()
+        assert "⚠️" in update.message.reply_text.call_args[0][0]

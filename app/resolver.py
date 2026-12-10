@@ -58,8 +58,9 @@ class ContactResolver:
 
     def load_snapshot(self, snapshot: dict) -> list:
         profile = snapshot.get("profile", {})
-        self._my_id = profile.get("id")
-        names = profile.get("names", [])
+        contact = profile.get("contact") if isinstance(profile.get("contact"), dict) else profile
+        self._my_id = contact.get("id")
+        names = contact.get("names", [])
         if names and self._my_id:
             n = names[0]
             first = n.get("firstName", "")

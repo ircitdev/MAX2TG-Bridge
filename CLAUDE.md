@@ -4,7 +4,7 @@
 
 ## Что это
 
-Двусторонний мост MAX (`ws-api.oneme.ru`) ↔ Telegram через форум-топики супергруппы. Каждый MAX-чат = свой topic в Telegram. Userbot подключается WebSocket'ом к MAX по `__oneme_auth` токену, Telegram-side — обычный bot через python-telegram-bot polling.
+Двусторонний мост MAX (`wss://api.oneme.ru/websocket`) ↔ Telegram через форум-топики супергруппы. Каждый MAX-чат = свой topic в Telegram. Userbot подключается бинарным WebSocket'ом к MAX по `__oneme_auth` токену, Telegram-side — обычный bot через python-telegram-bot polling.
 
 Основан на [Aist/max2tg](https://github.com/Aist/max2tg), но переписан вокруг форум-топиков и расширен. Лицензия MIT.
 
@@ -18,9 +18,9 @@ app/
   max_listener.py  # MAX → TG handler (incoming), auto-topic creation
   resolver.py      # кеш контактов / чатов (chats_raw, contacts_raw)
   tg_sender.py     # TelegramSender + ensure_topic (create/rename)
-  tg_handler.py    # TG → MAX handler + команды /bind, /add, /profile, /intro, /del, /help
+  tg_handler.py    # TG → MAX handler + команды /bind, /add, /sync, /profile, /intro, /del, /help
   topics.py        # TopicStore: JSON-карта max_chat_id ↔ thread_id
-tests/             # 191 pytest, asyncio_mode=auto
+tests/             # 202 pytest, asyncio_mode=auto
 docs/cover.jpg     # обложка README
 state/             # runtime (топик-карта), gitignored
 logs/              # логи, gitignored
@@ -28,9 +28,9 @@ logs/              # логи, gitignored
 
 ## Протокол MAX (наши находки)
 
-WebSocket: `wss://ws-api.oneme.ru/websocket`, `Origin: https://web.max.ru`.
+WebSocket: `wss://api.oneme.ru/websocket`, `Origin: https://web.max.ru` (`ws-api.oneme.ru` отключён, возвращает `NXDOMAIN`).
 
-Пакет: `{"ver":11,"cmd":0,"seq":N,"opcode":OP,"payload":{...}}`. Ответ: `cmd=1` (OK) или `cmd=3` (error).
+Пакет (`ver=10` бинарный протокол): 10-байтовый заголовок (`ver:u8=10, cmd:u8, seq:i16, opcode:i16, cof:u8, len:u24`) + MessagePack payload (сжатый LZ4 block при `len > 32`, `uncompressed_size = len * cof`; `ExtType(1)` = nested MessagePack int64/BigInt). Ответ: `cmd=1` (OK) или `cmd=3` (error). В `AUTH_SNAPSHOT` профиль приходит в `profile.contact.id`, `_on_ready_cb` запускается через `asyncio.create_task`, чтобы `op=32` не блокировал чтение WS. `seq` оборачивается по маске `0x7FFF`. На входящие `cmd=0` `HEARTBEAT_PING` (1) и `DISPATCH` (128) клиент шлёт `cmd=1` ACK.
 
 | Opcode | Назначение |
 |---|---|
@@ -93,6 +93,7 @@ WebSocket: `wss://ws-api.oneme.ru/websocket`, `Origin: https://web.max.ru`.
 
 - `/bind <chat_id|URL> [title]` — ручная привязка топика к MAX-чату.
 - `/add <https://max.ru/join/...>` — резолв инвайт-ссылки + создание топика. `/u/<token>` пока не поддерживается.
+- `/sync` — массовое создание топиков с карточками для всех чатов из `resolver.chats_raw`, у которых ещё нет топика.
 - `/profile` — в топике, профиль собеседника (имя/id/аватар).
 - `/intro` — перепост закреплённой карточки.
 - `/del` — удалить топик с подтверждением (inline-кнопки).
@@ -105,7 +106,7 @@ WebSocket: `wss://ws-api.oneme.ru/websocket`, `Origin: https://web.max.ru`.
 
 ## Тесты
 
-`pytest -q` → 191 passed. asyncio_mode=auto. Покрытие: TopicStore, config, listener helpers (форматирование размеров, throttle), tg_handler (роутинг команд, маршрутизация медиа), max_client опкоды.
+`pytest -q` → 202 passed. asyncio_mode=auto. Покрытие: TopicStore, config, listener helpers (форматирование размеров, throttle), tg_handler (роутинг команд, `/sync`, маршрутизация медиа), max_client (опкоды, бинарный фрейминг `ver=10`, обработка `bytes`).
 
 ## Деплой
 
@@ -130,7 +131,7 @@ pytest -q
 ssh max2tg "cd /opt/max2tg && docker compose ps && docker compose logs --tail=50 max2tg"
 
 # Структура развёртывания
-# - Контейнер max2tg-max2tg-1, образ собран из ./Dockerfile (python:3.12-slim → alpine; работает несмотря на glibc→musl, потому что слои совместимы).
+# - Контейнер max2tg-max2tg-1, образ собран из ./Dockerfile (python:3.12-alpine builder с gcc/musl-dev для lz4 → python:3.12-alpine).
 ```
 
 ## Ссылки

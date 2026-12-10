@@ -1,18 +1,72 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import random
+import struct
 import time
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
 
 import aiohttp
+import lz4.block
+import msgpack
 
 log = logging.getLogger(__name__)
 
 DEBUG_DIR = "debug"
+_PROTO_VERSION = 10
+_HEADER_SIZE = 10
+_LZ4_THRESHOLD = 32
+_APP_VERSION = "26.12.3"
+
+
+def _msgpack_ext_hook(code: int, data: bytes) -> Any:
+    """Decode MAX ext type 1 (nested MessagePack int64/BigInt)."""
+    if code == 1:
+        return msgpack.unpackb(data, raw=False)
+    return msgpack.ExtType(code, data)
+
+
+def _encode_packet(cmd: int, seq: int, opcode: int, payload: Any = None) -> bytes:
+    """Encode a MAX ver=10 binary WebSocket frame (10B header + optional LZ4 + MessagePack)."""
+    data = b"" if payload is None else msgpack.packb(payload, use_bin_type=True)
+    cof = 0
+    if len(data) > _LZ4_THRESHOLD:
+        compressed = lz4.block.compress(data, store_size=False)
+        if len(compressed) < len(data):
+            cof = min(math.ceil(len(data) / len(compressed)), 255)
+            data = compressed
+    length = len(data)
+    header = struct.pack(">BBhhB", _PROTO_VERSION, cmd, seq, opcode, cof) + length.to_bytes(3, "big")
+    return header + data
+
+
+def _decode_packet(raw: bytes) -> dict:
+    """Decode a MAX ver=10 binary WebSocket frame into a dict matching _handle()."""
+    if len(raw) < _HEADER_SIZE:
+        raise ValueError(f"Packet too short: {len(raw)} bytes")
+    ver, cmd, seq, opcode, cof = struct.unpack(">BBhhB", raw[:7])
+    if ver != _PROTO_VERSION:
+        log.warning("Unexpected MAX proto version %d for op=%d", ver, opcode)
+    length = (raw[7] << 16) | (raw[8] << 8) | raw[9]
+    if length <= 0:
+        return {"ver": ver, "cmd": cmd, "seq": seq, "opcode": opcode, "payload": {}}
+    body = raw[_HEADER_SIZE : _HEADER_SIZE + length]
+    if len(body) != length:
+        raise ValueError(f"Truncated packet: expected {length} bytes, got {len(body)}")
+    if cof > 0:
+        body = lz4.block.decompress(body, uncompressed_size=length * cof)
+    payload = msgpack.unpackb(body, raw=False, ext_hook=_msgpack_ext_hook, strict_map_key=False)
+    return {
+        "ver": ver,
+        "cmd": cmd,
+        "seq": seq,
+        "opcode": opcode,
+        "payload": payload if payload is not None else {},
+    }
 
 
 def _log_task_exception(task: "asyncio.Task") -> None:
@@ -92,7 +146,7 @@ class MaxMessage:
 
 
 class MaxClient:
-    WS_URL = "wss://ws-api.oneme.ru/websocket"
+    WS_URL = "wss://api.oneme.ru/websocket"
     HEARTBEAT_SEC = 30
     RECONNECT_SEC = 5
     chat_ids = []
@@ -131,21 +185,25 @@ class MaxClient:
 
     # ── transport ──────────────────────────────────────────────────
 
-    async def _send(self, opcode: int, payload: dict) -> int:
+    async def _send(
+        self,
+        opcode: int,
+        payload: dict | None,
+        *,
+        cmd: int = 0,
+        seq: int | None = None,
+    ) -> int:
         if not self._ws or self._ws.closed:
             return -1
-        seq = self._seq
-        pkt = {
-            "ver": 11,
-            "cmd": 0,
-            "seq": seq,
-            "opcode": opcode,
-            "payload": payload,
-        }
-        self._seq += 1
-        raw = json.dumps(pkt, ensure_ascii=False)
-        log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, raw[:800])
-        await self._ws.send_str(raw)
+        if seq is None:
+            seq = self._seq
+            self._seq = (self._seq + 1) & 0x7FFF
+        raw = _encode_packet(cmd, seq, opcode, payload)
+        log.debug(
+            ">>> SEND cmd=%d op=%d seq=%d (%dB) | %s",
+            cmd, opcode, seq, len(raw), str(payload)[:800],
+        )
+        await self._ws.send_bytes(raw)
         return seq
 
     async def cmd(self, opcode: int, payload: dict, timeout: float = 10) -> dict:
@@ -153,6 +211,8 @@ class MaxClient:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict] = loop.create_future()
         seq = await self._send(opcode, payload)
+        if seq < 0:
+            return {}
         self._pending[seq] = fut
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
@@ -197,11 +257,18 @@ class MaxClient:
                             OpCode.HANDSHAKE,
                             {
                                 "deviceId": self.device_id,
+                                "clientSessionId": int(time.time() * 1000),
                                 "userAgent": {
                                     "deviceType": "WEB",
-                                    "deviceName": "Chrome 131.0.0.0",
+                                    "locale": "ru",
+                                    "deviceLocale": "ru",
+                                    "osVersion": "Windows",
+                                    "deviceName": "Chrome",
+                                    "headerUserAgent": _USER_AGENT,
+                                    "appVersion": _APP_VERSION,
+                                    "screen": "1080x1920 1.0x",
+                                    "timezone": "Europe/Moscow",
                                 },
-                                "appVersion": "26.2.2",
                             },
                         )
 
@@ -210,7 +277,9 @@ class MaxClient:
                         )
 
                         async for msg in ws:
-                            if msg.type == aiohttp.WSMsgType.TEXT:
+                            if msg.type == aiohttp.WSMsgType.BINARY:
+                                await self._handle(_decode_packet(msg.data))
+                            elif msg.type == aiohttp.WSMsgType.TEXT:
                                 await self._handle(json.loads(msg.data))
                             elif msg.type in (
                                 aiohttp.WSMsgType.CLOSED,
@@ -264,31 +333,41 @@ class MaxClient:
 
         # server-initiated events — not a reply to one of our requests
         else:
-            payload_preview = json.dumps(payload, ensure_ascii=False)
-            if len(payload_preview) > 3000:
-                payload_preview = payload_preview[:3000] + "…"
-
             if op == OpCode.HANDSHAKE and cmd == 1:
                 log.info("Handshake OK → sending auth token...")
                 await self._send(
                     OpCode.AUTH_SNAPSHOT,
                     {
-                        "chatsCount": 10,
+                        "chatsCount": 100,
                         "interactive": True,
                         "token": self.token,
                     },
                 )
 
             elif op == OpCode.AUTH_SNAPSHOT and cmd == 1:
-                self._my_id = payload.get("profile", {}).get("id")
+                profile = payload.get("profile", {})
+                contact = profile.get("contact") if isinstance(profile.get("contact"), dict) else profile
+                self._my_id = contact.get("id")
                 log.info("Authorized! my_id=%s", self._my_id)
                 if self.debug:
                     self._dump_json("snapshot.json", payload)
 
                 if self._on_ready_cb:
-                    await self._on_ready_cb(payload)
+                    task = asyncio.create_task(self._on_ready_cb(payload))
+                    task.add_done_callback(_log_task_exception)
 
             elif op == OpCode.DISPATCH:
+                if cmd == 0 and seq is not None:
+                    msg_id = (payload.get("message") or {}).get("id")
+                    chat_id = payload.get("chatId")
+                    if chat_id is not None and msg_id is not None:
+                        await self._send(
+                            OpCode.DISPATCH,
+                            {"chatId": chat_id, "messageId": msg_id},
+                            cmd=1,
+                            seq=seq,
+                        )
+
                 self._dispatch_counter += 1
                 if self.debug and self._dispatch_counter <= 20:
                     self._dump_json(
@@ -311,9 +390,16 @@ class MaxClient:
                 log.debug("UPLOAD_READY op=136: %s", payload)
 
             elif op in (OpCode.HEARTBEAT_PING,):
+                if cmd == 0 and seq is not None:
+                    await self._send(OpCode.HEARTBEAT_PING, None, cmd=1, seq=seq)
                 log.debug("Heartbeat op=%s", op)
 
             elif cmd not in (1, 3):
+                payload_preview = json.dumps(
+                    payload,
+                    ensure_ascii=False,
+                    default=lambda o: f"<{len(o)}B>" if isinstance(o, (bytes, bytearray)) else str(o),
+                )
                 log.info("<<< EVENT op=%-4s cmd=%-3s | %s", op, cmd, payload_preview[:500])
 
     # ── WebSocket RPC: fetch contacts ──────────────────────────────
@@ -655,7 +741,7 @@ class MaxClient:
         path = os.path.join(DEBUG_DIR, filename)
         try:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2, default=str)
             log.info("Dumped %s (%d bytes)", path, os.path.getsize(path))
         except Exception:
             log.exception("Failed to dump %s", path)

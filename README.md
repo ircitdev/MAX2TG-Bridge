@@ -54,9 +54,9 @@
 ### Управление
 - Авто-создание форум-топика на каждый новый чат MAX
 - Закреплённая карточка профиля при создании топика
-- Команды: `/bind`, `/add`, `/profile`, `/intro`, `/del`, `/help`
+- Команды: `/bind`, `/add`, `/sync`, `/profile`, `/intro`, `/del`, `/help`
 - Опциональное ограничение «отвечать может только владелец» (`TG_ALLOWED_USER_ID`)
-- SOCKS5-прокси для Telegram (`TG_PROXY`)
+- HTTP / SOCKS5-прокси для Telegram (`TG_PROXY`)
 - Карта связок переживает рестарт (`state/topics.json`)
 - Авто-переподключение к MAX и алёрт при обрыве
 
@@ -66,8 +66,8 @@
 
 ```
   ┌────────────────┐    WebSocket    ┌──────────────────┐
-  │  ws-api.       │  ◄────────────► │   max2tg (app)   │
-  │  oneme.ru      │                 │  ├ MaxClient     │
+  │  api.          │  ◄────────────► │   max2tg (app)   │
+  │  oneme.ru      │  (binary v10)   │  ├ MaxClient     │
   └────────────────┘                 │  ├ Resolver      │
                                      │  ├ TelegramSender│
   ┌────────────────┐    Bot API      │  └ tg_handler    │
@@ -77,7 +77,7 @@
 ```
 
 - `app/main.py` — точка входа: загружает `.env`, поднимает MaxClient (WS), Telegram Application (polling), привязывает их через TopicStore.
-- `app/max_client.py` — WebSocket-клиент MAX. Опкоды auth/dispatch/send/upload, retries, reconnect.
+- `app/max_client.py` — WebSocket-клиент MAX (`wss://api.oneme.ru/websocket`, бинарный протокол `ver=10`: 10-байтовый заголовок + MessagePack + LZ4). Опкоды auth/dispatch/send/upload, retries, reconnect.
 - `app/max_listener.py` — приём сообщений из MAX, маршрутизация в Telegram-топики, авто-создание топиков, постинг карточки.
 - `app/resolver.py` — кеш контактов и чатов MAX.
 - `app/tg_sender.py` — отправка в Telegram, `ensure_topic` (создание форум-топиков, переименование при появлении настоящего имени).
@@ -181,7 +181,7 @@ sudo journalctl -u max2tg -f
 | `TG_CHAT_ID` | да | ID супергруппы (отрицательное число вида `-100…`) |
 | `TG_ALLOWED_USER_ID` | нет | Свой Telegram-user-id — ограничивает кто может слать команды и ответы |
 | `MAX_CHAT_IDS` | нет | Список chat_id MAX через запятую — если задан, обрабатываются только эти чаты |
-| `TG_PROXY` | нет | SOCKS5-прокси для Telegram, формат `socks5://[user:pass@]host:port` |
+| `TG_PROXY` | нет | HTTP или SOCKS5-прокси для Telegram (`http://...` или `socks5://[user:pass@]host:port`) |
 | `STATE_DIR` | нет | Папка для `topics.json` (по умолчанию `state`) |
 | `REPLY_ENABLED` | нет | `true` — включить ответы из топиков в MAX |
 | `DEBUG` | нет | `true` — verbose-логи + dump JSON в `debug/` |
@@ -196,6 +196,7 @@ sudo journalctl -u max2tg -f
 |---|---|
 | `/bind <chat_id или URL> [название]` | Создать топик под конкретный чат MAX. URL вида `https://web.max.ru/<chat_id>` тоже принимается. |
 | `/add <https://max.ru/join/...>` | Открыть групповую/канальную ссылку MAX, создать топик и поставить карточку. |
+| `/sync` | Создать топики с закреплёнными карточками для всех известных чатов MAX, у которых ещё нет топика (с обработкой `RetryAfter`). |
 | `/profile` | (в топике) Показать профиль собеседника MAX: имя, id, аватар. |
 | `/intro` | (в топике) Перепостить и закрепить карточку профиля. |
 | `/del` | (в топике) Удалить топик и снять связь с MAX-чатом (с подтверждением). |
@@ -224,7 +225,7 @@ pip install pytest pytest-asyncio
 pytest -q
 ```
 
-Покрытие: `app/topics.py` (TopicStore), `app/config.py` (загрузка env), `app/max_listener.py` (форматирование, throttle), `app/tg_handler.py` (роутинг команд и медиа), `app/max_client.py` (опкоды). 191 тест.
+Покрытие: `app/topics.py` (TopicStore), `app/config.py` (загрузка env), `app/max_listener.py` (форматирование, throttle), `app/tg_handler.py` (роутинг команд, `/sync`, медиа), `app/max_client.py` (опкоды, бинарный фрейминг `ver=10`). 202 теста.
 
 ### Структура проекта
 
@@ -239,7 +240,7 @@ max2tg/
 │   ├── tg_sender.py        # TG отправка + ensure_topic
 │   ├── tg_handler.py       # TG → MAX роутинг и команды
 │   └── topics.py           # TopicStore (JSON-карта)
-├── tests/                  # 191 pytest
+├── tests/                  # 202 pytest
 ├── docs/cover.jpg          # обложка README
 ├── state/                  # рантайм-данные (gitignored)
 ├── logs/                   # логи (gitignored)
@@ -255,7 +256,7 @@ max2tg/
 ## Disclaimer
 
 1. Проект **независимый, неофициальный**, не связан с разработчиками MAX (VK Group) или Telegram (TG Messenger Inc.).
-2. Использует **reverse-engineered** протокол MAX (WebSocket `ws-api.oneme.ru`). Протокол может измениться без предупреждения — мост может перестать работать.
+2. Использует **reverse-engineered** протокол MAX (бинарный WebSocket `wss://api.oneme.ru/websocket`). Протокол может измениться без предупреждения — мост может перестать работать.
 3. Работает как **userbot** к твоему MAX-аккаунту — есть формальный риск блокировки по правилам сервиса. Используй на свой страх и риск.
 4. Программа предоставляется **«как есть»**, без гарантий.
 

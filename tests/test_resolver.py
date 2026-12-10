@@ -101,6 +101,22 @@ class TestLoadSnapshot:
         resolver.load_snapshot(snapshot)
         assert resolver._my_id == 42
 
+    def test_nested_profile_contact_supported(self):
+        resolver = self._make_resolver()
+        snapshot = {
+            "profile": {
+                "contact": {
+                    "id": 304830682,
+                    "names": [{"firstName": "Aleksandr", "lastName": "Uspeshnyy"}],
+                },
+                "profileOptions": [2, 3, 4],
+            },
+            "chats": [],
+        }
+        resolver.load_snapshot(snapshot)
+        assert resolver._my_id == 304830682
+        assert resolver.users[304830682] == "Aleksandr Uspeshnyy"
+
     def test_own_name_populated(self):
         resolver = self._make_resolver()
         snapshot = {
