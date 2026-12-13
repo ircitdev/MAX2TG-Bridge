@@ -2,7 +2,7 @@ import asyncio
 import io
 import logging
 
-from telegram import Bot, InputFile
+from telegram import Bot, InputFile, ReplyParameters
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TimedOut
 from telegram.request import HTTPXRequest
@@ -128,19 +128,27 @@ class TelegramSender:
 
     # ── send methods ───────────────────────────────────────────────
 
-    async def send(self, text: str, message_thread_id: int | None = None) -> None:
+    async def send(self, text: str, message_thread_id: int | None = None,
+                   reply_to_message_id: int | None = None) -> None:
         if not text:
             return
 
         if len(text) > TG_MAX_LENGTH:
             text = text[: TG_MAX_LENGTH - 20] + "\n\n[...усечено]"
 
+        extra = {}
+        if reply_to_message_id is not None:
+            extra["reply_parameters"] = ReplyParameters(
+                message_id=reply_to_message_id,
+                allow_sending_without_reply=True,
+            )
         await self._retry(
             lambda: self._bot.send_message(
                 chat_id=self._chat_id,
                 text=text,
                 parse_mode=ParseMode.HTML,
                 message_thread_id=message_thread_id,
+                **extra,
             )
         )
 
@@ -206,6 +214,28 @@ class TelegramSender:
                     message_thread_id=message_thread_id,
                 )
             )
+
+    async def send_location(self, latitude: float, longitude: float,
+                            message_thread_id: int | None = None):
+        return await self._retry(
+            lambda: self._bot.send_location(
+                chat_id=self._chat_id,
+                latitude=latitude,
+                longitude=longitude,
+                message_thread_id=message_thread_id,
+            )
+        )
+
+    async def send_contact(self, phone: str, name: str,
+                           message_thread_id: int | None = None):
+        return await self._retry(
+            lambda: self._bot.send_contact(
+                chat_id=self._chat_id,
+                phone_number=phone,
+                first_name=name,
+                message_thread_id=message_thread_id,
+            )
+        )
 
     async def send_sticker(self, data: bytes, message_thread_id: int | None = None) -> None:
         await self._retry(

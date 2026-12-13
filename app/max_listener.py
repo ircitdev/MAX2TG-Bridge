@@ -2,6 +2,7 @@ import asyncio
 import logging
 from datetime import datetime
 from html import escape
+from math import isfinite
 
 from app.max_client import MaxClient, MaxMessage
 from app.resolver import ContactResolver
@@ -41,6 +42,33 @@ def _guess_media_kind(filename: str) -> str:
         if name_lower.endswith(ext):
             return "video"
     return "document"
+
+
+def _coordinates(attach: dict) -> tuple[float, float] | None:
+    def first_value(*keys):
+        return next((attach[key] for key in keys if attach.get(key) is not None), None)
+
+    latitude = first_value("lat", "latitude")
+    longitude = first_value("lon", "lng", "longitude")
+    if isinstance(latitude, bool) or isinstance(longitude, bool):
+        return None
+    try:
+        lat, lon = float(latitude), float(longitude)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if isfinite(lat) and isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
+        return lat, lon
+    return None
+
+
+def _contact_details(attach: dict) -> tuple[str, str]:
+    name = attach.get("name") or " ".join(
+        str(attach.get(key) or "") for key in ("firstName", "lastName")
+    ).strip() or "Контакт MAX"
+    phone = attach.get("phone") or attach.get("phoneNumber") or ""
+    if not isinstance(phone, (str, int)) or isinstance(phone, bool):
+        phone = ""
+    return str(name), str(phone).strip()
 
 
 async def _send_attach(
@@ -161,17 +189,38 @@ async def _send_attach(
         return True
 
     if atype == "LOCATION":
-        lat = attach.get("lat") or attach.get("latitude")
-        lon = attach.get("lon") or attach.get("lng") or attach.get("longitude")
-        if lat and lon:
-            await sender.send(f"{header_text}\n📍 {lat}, {lon}", message_thread_id=thread_id)
+        pair = _coordinates(attach)
+        if pair is None:
+            await sender.send(
+                f"{header_text}\n<i>[геолокация: координаты недоступны]</i>",
+                message_thread_id=thread_id,
+            )
+            return True
+
+        sent = await sender.send_location(*pair, message_thread_id=thread_id)
+        if sent is not None:
+            await sender.send(
+                header_text, message_thread_id=thread_id,
+                reply_to_message_id=sent.message_id,
+            )
         else:
-            await sender.send(f"{header_text}\n<i>[геолокация]</i>", message_thread_id=thread_id)
+            await sender.send(
+                f"{header_text}\n📍 {pair[0]}, {pair[1]}",
+                message_thread_id=thread_id,
+            )
         return True
 
     if atype == "CONTACT":
-        name = attach.get("name", "")
-        phone = attach.get("phone", "")
+        name, phone = _contact_details(attach)
+        if phone:
+            sent = await sender.send_contact(phone, name, message_thread_id=thread_id)
+            if sent is not None:
+                await sender.send(
+                    header_text, message_thread_id=thread_id,
+                    reply_to_message_id=sent.message_id,
+                )
+                return True
+
         text = f"{header_text}\n👤 {escape(name)}"
         if phone:
             text += f" — {escape(phone)}"
